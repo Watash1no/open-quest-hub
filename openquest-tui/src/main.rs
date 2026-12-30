@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod adb;
-use adb::{AppInfo, Device, DeviceStatus, FileEntry};
+use adb::{AppInfo, Device, DeviceStatus, FileEntry, LogcatStream, TransferEvent, TransferKind};
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -53,7 +53,7 @@ impl Config {
             let Some(colon) = line.find(':') else { continue; };
             let key = line[..colon].trim().trim_matches(',').trim_matches('"');
             let rest = line[colon + 1..].trim().trim_end_matches(',').trim_end_matches('}');
-            let value = rest.trim().trim_matches('"').to_string();
+            let value = json_unescape(rest.trim().trim_matches('"'));
             match key {
                 "media_save_dir" if !value.is_empty() => {
                     config.media_save_dir = PathBuf::from(value);
@@ -87,6 +87,29 @@ impl Config {
 
 fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn json_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Drop the last character from a path string in a char-boundary-safe way.
@@ -145,7 +168,7 @@ impl BannerMode {
 const BANNER_OPENQUEST: [&str; 4] = [
     "+===========================================================+",
     "|   O P E N   Q U E S T  -  A D B   D E V I C E   T O O L   |",
-    "|   v 0 . 1   ·   m e t a   q u e s t   ·   a n d r o i d   |",
+    "|  v 1 . 1 . 1  ·   m e t a   q u e s t   ·   a n d r o i d |",
     "+===========================================================+",
 ];
 
@@ -311,7 +334,8 @@ struct App {
     notification_at: Option<Instant>,
 
     // Async
-    logcat_receiver: Option<mpsc::Receiver<String>>,
+    logcat_receiver: Option<LogcatStream>,
+    device_poll_rx: Option<mpsc::Receiver<Vec<Device>>>,
 
     // Overlays
     confirm: Option<ConfirmAction>,
@@ -340,7 +364,43 @@ struct App {
     // Logcat editing
     logcat_filter_input: String,
     logcat_filter_focused: bool,
+
+    // ─── In-flight transfers (downloads / pushes) ─────────────────────────
+    /// Auto-incrementing id (also shown to the user in debug contexts).
+    next_job_id: u64,
+    /// Active and recently-completed transfers. A finished entry stays in the
+    /// list for `JOB_TTL` so the bar's "✓ done" tick is visible before it
+    /// fades out — without that, a fast local-filesystem download would flash
+    /// and disappear before the eye could register it.
+    jobs: Vec<Job>,
+    next_job_idx: usize, // FIFO index for reaping completed jobs (very old entries)
 }
+
+struct Job {
+    /// Monotonic id assigned at spawn time. Not currently used by the UI,
+    /// but useful in logs and would enable a future "click a row to see
+    /// details" interaction.
+    #[allow(dead_code)]
+    id: u64,
+    label: String,
+    kind: TransferKind,
+    bytes_done: u64,
+    bytes_total: u64,
+    /// When the job entered the queue. Used by the indeterminate-progress
+    /// bars in `draw_progress` and as a hook for future per-job elapsed
+    /// counters.
+    #[allow(dead_code)]
+    started_at: Instant,
+    /// `Some(_)` once the worker has reported a terminal state. We keep the
+    /// entry around so the user sees the "done" mark; reaped by `tick_progress`
+    /// after `JOB_TTL` elapses.
+    finished_at: Option<Instant>,
+    finished_ok: Option<Result<(), String>>,
+    receiver: Option<mpsc::Receiver<TransferEvent>>,
+}
+
+const JOB_TTL: Duration = Duration::from_millis(1500);
+const MAX_VISIBLE_JOBS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsField {
@@ -383,6 +443,7 @@ impl App {
             notification: None,
             notification_at: None,
             logcat_receiver: None,
+            device_poll_rx: None,
             confirm: None,
             help_visible: false,
             terminal_size: (0, 0),
@@ -399,6 +460,9 @@ impl App {
             settings_dirty: false,
             logcat_filter_input,
             logcat_filter_focused: false,
+            next_job_id: 1,
+            jobs: Vec::new(),
+            next_job_idx: 0,
         }
     }
 
@@ -423,19 +487,207 @@ impl App {
         }
     }
 
+    // ─── In-flight transfers ──────────────────────────────────────────────────
+
+    /// Spawn a non-blocking adb pull and register a job entry. Returns the
+    /// job id so the caller can attach context (batch indices, etc.).
+    fn start_pull_job(&mut self, device_id: &str, remote: &str, local: &str, size: Option<u64>) -> u64 {
+        let handle = adb::pull_file_streaming(device_id, remote, local, size);
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.jobs.push(Job {
+            id,
+            label: handle.label,
+            kind: TransferKind::Pull,
+            bytes_done: 0,
+            bytes_total: size.unwrap_or(0),
+            started_at: Instant::now(),
+            finished_at: None,
+            finished_ok: None,
+            receiver: Some(handle.receiver),
+        });
+        id
+    }
+
+    fn start_push_job(&mut self, device_id: &str, local: &str, remote: &str) -> u64 {
+        let bytes_total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let handle = adb::push_file_streaming(device_id, local, remote);
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.jobs.push(Job {
+            id,
+            label: handle.label,
+            kind: TransferKind::Push,
+            bytes_done: 0,
+            bytes_total,
+            started_at: Instant::now(),
+            finished_at: None,
+            finished_ok: None,
+            receiver: Some(handle.receiver),
+        });
+        id
+    }
+
+    fn start_install_job(&mut self, device_id: &str, local: &str) -> u64 {
+        let bytes_total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let handle = adb::install_file_streaming(device_id, local);
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.jobs.push(Job {
+            id,
+            label: handle.label,
+            kind: TransferKind::Install,
+            bytes_done: 0,
+            bytes_total,
+            started_at: Instant::now(),
+            finished_at: None,
+            finished_ok: None,
+            receiver: Some(handle.receiver),
+        });
+        id
+    }
+
+    /// Drain progress events and reap finished jobs. Bounded work per tick
+    /// to keep the UI responsive even with several in-flight transfers.
+    fn tick_progress(&mut self) {
+        // Notifications to flush after the loop ends — calling `self.notify`
+        // from inside the iterator would re-borrow `self` and trip the
+        // borrow checker. The list is bounded (one entry per finish event
+        // per tick).
+        let mut toasts: Vec<String> = Vec::new();
+
+        // Drain up to 32 events per tick — plenty at 10/sec/job, leaves
+        // headroom for several concurrent jobs without ever blocking.
+        for _ in 0..32 {
+            let mut progressed = false;
+            for job in self.jobs.iter_mut() {
+                let Some(rx) = job.receiver.as_ref() else { continue };
+                match rx.try_recv() {
+                    Ok(TransferEvent::Progress { bytes_done, bytes_total }) => {
+                        if bytes_done > job.bytes_done { job.bytes_done = bytes_done; }
+                        // The worker's total is constant (or bumps up at the
+                        // final event); always store a positive value so the
+                        // bar leaves its indeterminate "0 B…" state as soon as
+                        // the first real size arrives.
+                        if bytes_total > 0 {
+                            job.bytes_total = bytes_total;
+                        }
+                        progressed = true;
+                    }
+                    Ok(TransferEvent::Done(result)) => {
+                        job.finished_at = Some(Instant::now());
+                        job.finished_ok = Some(result.clone());
+                        if result.is_ok() {
+                            job.bytes_done = job.bytes_total.max(job.bytes_done);
+                        }
+                        job.receiver = None;
+                        match &result {
+                            Ok(()) => toasts.push(format!("✓ {} complete", job.label)),
+                            Err(e) => toasts.push(format!("✗ {} failed: {}", job.label, e)),
+                        }
+                        progressed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        // No event available yet — the worker/tailer is still
+                        // running (Progress fires ~10×/sec). Keep the receiver
+                        // so later Progress/Done events still get drained.
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Sender half gone without a Done event (worker
+                        // panicked or was killed). Mark it failed so the row
+                        // doesn't spin as indeterminate forever.
+                        job.finished_at = Some(Instant::now());
+                        job.finished_ok = Some(Err("transfer aborted".to_string()));
+                        job.receiver = None;
+                        toasts.push(format!("✗ {} aborted", job.label));
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed { break; }
+        }
+
+        // Drop rows whose TTL has elapsed and emit any toasts we collected.
+        self.jobs.retain(|job| match job.finished_at {
+            Some(at) => at.elapsed() <= JOB_TTL,
+            None => true,
+        });
+        self.next_job_idx = 0;
+
+        if !toasts.is_empty() {
+            // Coalesce: if there's already an active notification, append to
+            // it; otherwise set the first one and ignore the rest. The
+            // alternative (one notification per file) is too noisy for a
+            // batch of 10+.
+            let joined = toasts.join("  ·  ");
+            if self.notification.is_none() {
+                self.notify(joined);
+            }
+        }
+    }
+
+    /// Number of rows the progress strip should occupy on screen.
+    fn progress_visible_rows(&self) -> u16 {
+        if self.jobs.is_empty() {
+            0
+        } else {
+            // +1 for the box title row +1 for borders above/below the bars.
+            (self.jobs.len().min(MAX_VISIBLE_JOBS) as u16) + 2
+        }
+    }
+
     // ─── Refresh ─────────────────────────────────────────────────────────────
 
-    fn refresh_devices(&mut self) {
-        self.devices = adb::list_devices();
-        if self.device_state.selected().is_none() {
-            let first = self.devices.iter().position(|d| d.status == DeviceStatus::Online);
-            self.device_state
-                .select(first.or(if self.devices.is_empty() { None } else { Some(0) }));
+    fn apply_devices(&mut self, devices: Vec<Device>) {
+        let prev_id = self.selected_device_id();
+        self.devices = devices;
+        if self.devices.is_empty() {
+            self.device_state.select(None);
+            return;
         }
+        // Preserve selection by device id across refreshes instead of raw index.
+        if let Some(ref pid) = prev_id {
+            if let Some(pos) = self.devices.iter().position(|d| &d.id == pid) {
+                self.device_state.select(Some(pos));
+                return;
+            }
+        }
+        let first = self.devices.iter().position(|d| d.status == DeviceStatus::Online);
+        self.device_state.select(first.or(Some(0)));
+    }
+
+    fn refresh_devices(&mut self) {
+        let devices = adb::list_devices();
+        self.apply_devices(devices);
         // Media refresh is intentionally NOT done here on every poll — the
         // shell-out to `find /sdcard` was freezing the UI on Quest 3. It runs
         // once in `main()` after the first `refresh_devices` and otherwise on
         // `r` press or device selection change.
+    }
+
+    fn start_async_device_refresh(&mut self) {
+        if self.device_poll_rx.is_some() {
+            return; // previous poll still in flight
+        }
+        let (tx, rx) = mpsc::channel();
+        self.device_poll_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(adb::list_devices());
+        });
+    }
+
+    fn poll_devices_result(&mut self) {
+        let Some(ref rx) = self.device_poll_rx else { return };
+        match rx.try_recv() {
+            Ok(devices) => {
+                self.device_poll_rx = None;
+                self.apply_devices(devices);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.device_poll_rx = None;
+            }
+        }
     }
 
     fn refresh_recent_media(&mut self) {
@@ -529,9 +781,9 @@ impl App {
     }
 
     fn poll_logcat(&mut self) {
-        let Some(ref rx) = self.logcat_receiver else { return };
+        let Some(ref stream) = self.logcat_receiver else { return };
         let mut count = 0;
-        while let Ok(line) = rx.try_recv() {
+        while let Ok(line) = stream.receiver.try_recv() {
             let level = LogLevel::from_line(&line);
             self.log_lines.push_back((line, level));
             if self.log_lines.len() > 2000 {
@@ -759,12 +1011,17 @@ impl App {
         }
     }
 
-    fn action_logcat_filter_changed(&mut self) {
+    fn action_logcat_filter_changed(&mut self, restart_stream: bool) {
         self.config.logcat_filter = self.logcat_filter_input.clone();
         self.settings_dirty = true;
-        if self.logcat_receiver.is_some() {
+        if restart_stream && self.logcat_receiver.is_some() {
             self.refresh_logcat();
         }
+    }
+
+    fn is_text_input_active(&self) -> bool {
+        self.logcat_filter_focused
+            || (self.view == View::Settings && self.settings_focus_is_editing())
     }
 
     fn settings_focus_is_editing(&self) -> bool {
@@ -790,7 +1047,13 @@ impl App {
         self.config.log_save_dir = PathBuf::from(self.config.log_save_dir.to_string_lossy().to_string());
         self.config.logcat_filter = self.logcat_filter_input.clone();
         match self.config.save() {
-            Ok(_) => { self.settings_dirty = false; self.notify("Settings saved"); }
+            Ok(_) => {
+                self.settings_dirty = false;
+                if self.logcat_receiver.is_some() {
+                    self.refresh_logcat();
+                }
+                self.notify("Settings saved");
+            }
             Err(e) => self.notify(format!("Save failed: {}", e)),
         }
     }
@@ -812,7 +1075,7 @@ impl App {
             }
             SettingsField::LogcatFilter => {
                 self.logcat_filter_input.pop();
-                self.action_logcat_filter_changed();
+                self.action_logcat_filter_changed(false);
             }
         }
     }
@@ -836,7 +1099,7 @@ impl App {
             }
             SettingsField::LogcatFilter => {
                 self.logcat_filter_input.push(c);
-                self.action_logcat_filter_changed();
+                self.action_logcat_filter_changed(false);
             }
         }
     }
@@ -901,16 +1164,19 @@ impl App {
 
     fn action_devices_boundary(&mut self) {
         if let Some(id) = self.selected_device_id() {
-            self.boundary_enabled = !self.boundary_enabled;
-            match adb::toggle_boundary(&id, self.boundary_enabled) {
-                Ok(_) => self.notify(if self.boundary_enabled { "Boundary enabled" } else { "Boundary disabled (paused)" }),
+            let next = !self.boundary_enabled;
+            match adb::toggle_boundary(&id, next) {
+                Ok(_) => {
+                    self.boundary_enabled = next;
+                    self.notify(if self.boundary_enabled { "Boundary enabled" } else { "Boundary disabled (paused)" });
+                }
                 Err(e) => self.notify(format!("Failed to toggle boundary: {}", e)),
             }
         }
     }
 
     fn action_devices_record(&mut self) {
-        // TODO: re-enable video recording once Quest 3 screenrecord issues are resolved.
+        self.notify("Video recording is temporarily disabled on Quest 3");
     }
 
     fn action_devices_media_open(&mut self, idx: usize) {
@@ -928,27 +1194,27 @@ impl App {
     }
 
     fn action_devices_media_download(&mut self) {
-        if let Some(id) = self.selected_device_id() {
-            let path = self.selected_media_idx
+        let id = match self.selected_device_id() {
+            Some(id) => id,
+            None => return,
+        };
+        let (path, name, size) = {
+            let media = self.selected_media_idx
                 .and_then(|idx| self.recent_media.get(idx))
-                .map(|m| m.path.clone());
-            let name = self.selected_media_idx
-                .and_then(|idx| self.recent_media.get(idx))
-                .map(|m| m.name.clone());
-            if let (Some(path), Some(name)) = (path, name) {
-                let dir = &self.config.media_save_dir;
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    self.notify(format!("Could not create dir: {}", e));
-                    return;
-                }
-                let local = dir.join(&name).to_string_lossy().into_owned();
-                self.notify("Downloading media...");
-                match adb::pull_file(&id, &path, &local) {
-                    Ok(_) => self.notify(format!("Downloaded → {}", local)),
-                    Err(e) => self.notify(format!("Failed to download: {}", e)),
-                }
+                .map(|m| (m.path.clone(), m.name.clone(), m.size));
+            match media {
+                Some(v) => v,
+                None => return,
             }
+        };
+        let dir = self.config.media_save_dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notify(format!("Could not create dir: {}", e));
+            return;
         }
+        let local = dir.join(&name).to_string_lossy().into_owned();
+        self.notify(format!("↓ Downloading {}…", name));
+        self.start_pull_job(&id, &path, &local, size);
     }
 
     fn action_devices_media_delete(&mut self) {
@@ -1020,10 +1286,7 @@ impl App {
 
     fn action_files_go_up(&mut self) {
         if self.current_path != "/" {
-            if let Some(pos) = self.current_path.rfind('/').filter(|&p| p > 0) {
-                self.current_path = self.current_path[..pos].to_string();
-                if self.current_path.is_empty() { self.current_path = "/".to_string(); }
-            }
+            self.current_path = parent_remote_path(&self.current_path);
             self.refresh_files();
         }
     }
@@ -1038,7 +1301,7 @@ impl App {
 
     fn action_install_select_all(&mut self) {
         let all: HashSet<usize> = self.local_files.iter().enumerate()
-            .filter(|(_, f)| f.is_apk)
+            .filter(|(_, f)| !f.is_dir && (f.is_apk || f.is_obb))
             .map(|(i, _)| i)
             .collect();
         if self.selected_local == all {
@@ -1097,6 +1360,10 @@ impl App {
                         } else if f.is_apk {
                             let path = f.full_path.to_string_lossy().to_string();
                             self.install_apks(vec![path]);
+                        } else if f.is_obb {
+                            let path = f.full_path.to_string_lossy().to_string();
+                            let name = f.name.clone();
+                            self.install_obbs(&[(path, name)]);
                         }
                     }
                 }
@@ -1110,10 +1377,7 @@ impl App {
 
     fn navigate_device_dir(&mut self, name: &str) {
         if name == ".." {
-            if let Some(pos) = self.current_path.rfind('/').filter(|&p| p > 0) {
-                self.current_path = self.current_path[..pos].to_string();
-                if self.current_path.is_empty() { self.current_path = "/".to_string(); }
-            }
+            self.current_path = parent_remote_path(&self.current_path);
         } else {
             let sep = if self.current_path.ends_with('/') { "" } else { "/" };
             self.current_path = format!("{}{}{}", self.current_path, sep, name);
@@ -1124,24 +1388,25 @@ impl App {
     // ─── Pull (single file) ───────────────────────────────────────────────────
 
     fn pull_file_at(&mut self, idx: usize) {
-        if let Some(file) = self.files.get(idx) {
-            if file.is_dir { return; }
-            let name = file.name.clone();
-            let sep = if self.current_path.ends_with('/') { "" } else { "/" };
-            let remote = format!("{}{}{}", self.current_path, sep, name);
-            let dir = &self.config.media_save_dir;
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                self.notify(format!("Could not create dir: {}", e));
-                return;
-            }
-            let local = dir.join(&name).to_string_lossy().into_owned();
-            if let Some(id) = self.selected_device_id() {
-                match adb::pull_file(&id, &remote, &local) {
-                    Ok(_) => self.notify(format!("Saved → {}", local)),
-                    Err(e) => self.notify(format!("Pull failed: {}", e)),
-                }
-            }
+        let file = match self.files.get(idx) {
+            Some(f) => f,
+            None => return,
+        };
+        if file.is_dir { return; }
+        let id = match self.selected_device_id() {
+            Some(id) => id,
+            None => return,
+        };
+        let name = file.name.clone();
+        let sep = if self.current_path.ends_with('/') { "" } else { "/" };
+        let remote = format!("{}{}{}", self.current_path, sep, name);
+        let dir = self.config.media_save_dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notify(format!("Could not create dir: {}", e));
+            return;
         }
+        let local = dir.join(&name).to_string_lossy().into_owned();
+        self.start_pull_job(&id, &remote, &local, file.size);
     }
 
     // ─── Download selected files ──────────────────────────────────────────────
@@ -1155,37 +1420,47 @@ impl App {
             Some(id) => id,
             None => { self.notify("No device selected"); return; }
         };
-        let dir = &self.config.media_save_dir;
-        if let Err(e) = std::fs::create_dir_all(dir) {
+        let dir = self.config.media_save_dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
             self.notify(format!("Could not create dir: {}", e));
             return;
         }
+        // Snapshot the selection up front so spacebar presses during the
+        // batch don't reshape mid-flight (which would re-spawn jobs for
+        // freshly-checked entries and leave the rest missing).
         let indices: Vec<usize> = self.selected_files.iter().copied().collect();
-        let mut ok = 0usize;
-        let mut fail = 0usize;
+        let mut spawned = 0usize;
+        let mut skipped = 0usize;
         for idx in indices {
-            if let Some(file) = self.files.get(idx) {
-                if file.is_dir { continue; }
-                let sep = if self.current_path.ends_with('/') { "" } else { "/" };
-                let remote = format!("{}{}{}", self.current_path, sep, file.name);
-                let local = dir.join(&file.name).to_string_lossy().into_owned();
-                match adb::pull_file(&id, &remote, &local) {
-                    Ok(_) => ok += 1,
-                    Err(_) => fail += 1,
-                }
-            }
+            let file = match self.files.get(idx) {
+                Some(f) => f,
+                None => { skipped += 1; continue; }
+            };
+            if file.is_dir { skipped += 1; continue; }
+            let sep = if self.current_path.ends_with('/') { "" } else { "/" };
+            let remote = format!("{}{}{}", self.current_path, sep, file.name);
+            let local = dir.join(&file.name).to_string_lossy().into_owned();
+            self.start_pull_job(&id, &remote, &local, file.size);
+            spawned += 1;
         }
         self.selected_files.clear();
-        self.notify(format!("Downloaded: {} OK, {} failed → {}", ok, fail, dir.display()));
+        if spawned > 0 {
+            self.notify(format!("↓ Downloading {} file(s)…", spawned));
+        }
+        if skipped > 0 {
+            // Surface only when something was actually skipped — silent if all
+            // were directories, the message would just be noise.
+            self.notify(format!("Skipped {} dir(s)", skipped));
+        }
     }
 
     // ─── Install APKs ─────────────────────────────────────────────────────────
 
     fn install_selected_apks(&mut self) {
-        let id = match self.selected_device_id() {
-            Some(id) => id,
-            None => { self.notify("No device selected"); return; }
-        };
+        if self.selected_device_id().is_none() {
+            self.notify("No device selected");
+            return;
+        }
 
         let apk_paths: Vec<String> = self.selected_local.iter()
             .filter_map(|&i| self.local_files.get(i))
@@ -1204,52 +1479,44 @@ impl App {
             return;
         }
 
-        // APKs — delegate to existing install_apks (signature untouched).
+        // APKs — spawn a non-blocking install job per file (same pattern as
+        // downloads/pushes), so the UI keeps responding during install.
         if !apk_paths.is_empty() {
             self.install_apks(apk_paths);
         }
 
-        let obb_results: Vec<String> = if !obb_entries.is_empty() {
-            obb_entries.iter().map(|(local, name)| {
-                let pkg = match parse_obb_package(name) {
-                    Some(p) => p,
-                    None => return format!("{} → parse-fail", name),
-                };
-                let dest_dir = format!("/sdcard/Android/obb/{}", pkg);
-                let mkdir_ok = std::process::Command::new("adb")
-                    .args(["-s", &id, "shell", "mkdir", "-p", &dest_dir])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !mkdir_ok {
-                    return format!("{} → mkdir-fail", name);
-                }
-                let dest = format!("{}/", dest_dir);
-                let push_ok = std::process::Command::new("adb")
-                    .args(["-s", &id, "push", local, &dest])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                let label = if push_ok { "OK" } else { "fail" };
-                format!("{} → {}/ ({})", name, dest_dir, label)
-            }).collect()
-        } else {
-            Vec::new()
-        };
+        // OBBs — `mkdir -p` is a single fast shell-out; the heavy `adb push`
+        // runs on a background worker with a progress row, not on the UI thread.
+        if !obb_entries.is_empty() {
+            self.install_obbs(&obb_entries);
+        }
 
         self.selected_local.clear();
+    }
 
-        if !obb_results.is_empty() {
-            let obb_msg = format!("OBB pushed: {}", obb_results.join(", "));
-            // If install_apks already notified an install summary, combine it.
-            if let Some(existing) = self.notification.clone() {
-                if existing.contains("Install done") {
-                    let combined = format!("{}; {}", existing, obb_msg);
-                    self.notify(combined);
-                    return;
+    fn install_obbs(&mut self, obb_entries: &[(String, String)]) {
+        let id = match self.selected_device_id() {
+            Some(id) => id,
+            None => { self.notify("No device selected"); return; }
+        };
+        for (local, name) in obb_entries {
+            let pkg = match parse_obb_package(name) {
+                Some(p) => p,
+                None => { self.notify(format!("{} → parse-fail", name)); continue; }
+            };
+            let dest_dir = format!("/sdcard/Android/obb/{}", pkg);
+            let mkdir_cmd = format!("mkdir -p '{}'", dest_dir.replace('\'', "'\\''"));
+            match std::process::Command::new("adb")
+                .args(["-s", &id, "shell", &mkdir_cmd])
+                .status()
+            {
+                Ok(s) if s.success() => {}
+                _ => {
+                    self.notify(format!("Failed to create {}", dest_dir));
+                    continue;
                 }
             }
-            self.notify(obb_msg);
+            self.start_push_job(&id, local, &format!("{}/", dest_dir));
         }
     }
 
@@ -1267,23 +1534,16 @@ impl App {
             Some(id) => id,
             None => { self.notify("No device selected"); return; }
         };
-        self.notify(format!("Pushing {} file(s)…", paths.len()));
-        let mut ok = 0usize;
-        let mut fail = 0usize;
-        for (local, name) in paths {
+        self.notify(format!("↑ Pushing {} file(s)…", paths.len()));
+        for (local, name) in &paths {
             let sep = if self.current_path.ends_with('/') { "" } else { "/" };
             let remote = format!("{}{}{}", self.current_path, sep, name);
-            let result = std::process::Command::new("adb")
-                .args(["-s", &id, "push", &local, &remote])
-                .status();
-            match result {
-                Ok(s) if s.success() => ok += 1,
-                _ => fail += 1,
-            }
+            self.start_push_job(&id, local, &remote);
         }
         self.selected_local.clear();
-        self.notify(format!("Pushed: {} OK, {} failed → {}", ok, fail, self.current_path));
-        self.refresh_files();
+        // refresh_files happens lazily when individual jobs finish — the
+        // device-side listing may take a moment to update, so deferring it
+        // to the last job is fine.
     }
 
     fn install_apks(&mut self, paths: Vec<String>) {
@@ -1292,18 +1552,9 @@ impl App {
             None => { self.notify("No device selected"); return; }
         };
         self.notify(format!("Installing {} APK(s)…", paths.len()));
-        let mut ok = 0usize;
-        let mut fail = 0usize;
-        for path in &paths {
-            let result = std::process::Command::new("adb")
-                .args(["-s", &id, "install", "-r", path])
-                .output();
-            match result {
-                Ok(o) if o.status.success() => ok += 1,
-                _ => fail += 1,
-            }
+        for path in paths {
+            self.start_install_job(&id, &path);
         }
-        self.notify(format!("Install done: {} OK, {} failed", ok, fail));
     }
 
     // ─── Keyboard ─────────────────────────────────────────────────────────────
@@ -1330,22 +1581,36 @@ impl App {
 
         if self.logcat_filter_focused {
             match key.code {
-                KeyCode::Esc | KeyCode::Enter => { self.logcat_filter_focused = false; }
-                KeyCode::Backspace => { self.logcat_filter_input.pop(); self.action_logcat_filter_changed(); }
+                KeyCode::Enter => {
+                    self.logcat_filter_focused = false;
+                    self.action_logcat_filter_changed(true);
+                }
+                KeyCode::Esc => {
+                    self.logcat_filter_focused = false;
+                    self.action_logcat_filter_changed(false);
+                }
+                KeyCode::Backspace => {
+                    self.logcat_filter_input.pop();
+                    self.action_logcat_filter_changed(false);
+                }
                 KeyCode::Char(c) => {
                     self.logcat_filter_input.push(c);
-                    self.action_logcat_filter_changed();
+                    self.action_logcat_filter_changed(false);
                 }
                 _ => {}
             }
             return;
         }
         if self.view == View::Settings && self.settings_focus_is_editing() {
+            use crossterm::event::KeyModifiers;
             match key.code {
                 KeyCode::Esc => { self.settings_clear_focus(); }
+                KeyCode::Enter => { self.save_settings_action(); self.settings_clear_focus(); }
                 KeyCode::Tab => self.settings_focus_next(),
                 KeyCode::Backspace => self.settings_backspace(),
-                KeyCode::Char('s') | KeyCode::Char('S') => self.save_settings_action(),
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.save_settings_action();
+                }
                 KeyCode::Char(c) => self.settings_append_char(c),
                 _ => {}
             }
@@ -1357,8 +1622,8 @@ impl App {
             KeyCode::BackTab => { self.tab_index = if self.tab_index == 0 { 5 } else { self.tab_index - 1 }; self.switch_tab(); }
             KeyCode::Up => self.nav_up(),
             KeyCode::Down => self.nav_down(),
-            KeyCode::PageUp => self.page_scroll(false),
-            KeyCode::PageDown => self.page_scroll(true),
+            KeyCode::PageUp => self.page_scroll(true),
+            KeyCode::PageDown => self.page_scroll(false),
             KeyCode::Enter => self.handle_enter(),
             KeyCode::Char(' ') => self.toggle_selection(),
             KeyCode::Esc => {
@@ -1680,11 +1945,13 @@ impl App {
         let banner_mode = BannerMode::from_area(area);
         let banner_h = banner_mode.height();
 
+        let progress_h = self.progress_visible_rows();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(banner_h),
                 Constraint::Length(3),
+                Constraint::Length(progress_h),
                 Constraint::Min(0),
                 Constraint::Length(1),
             ])
@@ -1723,16 +1990,21 @@ impl App {
             Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-                .split(chunks[2])
+                .split(chunks[3])
         } else {
             Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(chunks[2])
+                .split(chunks[3])
         };
 
         self.draw_sidebar(f, main_chunks[0]);
         self.draw_detail(f, main_chunks[1]);
+
+        // ── Progress strip (transfers) ──
+        if progress_h > 0 {
+            self.draw_progress(f, chunks[2]);
+        }
 
         // ── Status bar ──
         let status_msg = if let Some(ref n) = self.notification {
@@ -1762,7 +2034,7 @@ impl App {
             format!(" {} | active: {}{}", self.devices.len(), dev, sel)
         };
         let sc = if self.notification.is_some() { Color::Cyan } else { Color::DarkGray };
-        f.render_widget(Paragraph::new(status_msg).style(Style::default().fg(sc)), chunks[3]);
+        f.render_widget(Paragraph::new(status_msg).style(Style::default().fg(sc)), chunks[4]);
 
         if self.confirm.is_some() { self.draw_confirm(f, area); }
         if self.help_visible { self.draw_help(f, area); }
@@ -1802,6 +2074,125 @@ impl App {
                 f.render_widget(Paragraph::new(lines), area);
             }
         }
+    }
+
+    fn draw_progress(&self, f: &mut Frame, area: Rect) {
+        if self.jobs.is_empty() || area.height < 2 { return; }
+
+        // Snapshot jobs in order so we don't lock the borrow over draw.
+        let jobs_snapshot: Vec<JobRow> = self.jobs.iter().take(MAX_VISIBLE_JOBS).map(|j| {
+            let (icon, kind_label) = match j.kind {
+                TransferKind::Pull => ("⬇", "DL "),
+                TransferKind::Push => ("↑", "UP "),
+                TransferKind::Install => ("⤓", "IN "),
+            };
+            let finished_ok = j.finished_ok.as_ref().is_some_and(|r| r.is_ok());
+            let finished_err = j.finished_ok.as_ref().is_some_and(|r| r.is_err());
+            let pct = if finished_ok {
+                100.0
+            } else if j.bytes_total > 0 {
+                // Cap at 99% while finalizing (e.g. pm install commit / mv) so
+                // 100% only appears once the transfer truly succeeded.
+                ((j.bytes_done as f64 / j.bytes_total as f64) * 100.0).min(99.0)
+            } else {
+                0.0
+            };
+            let (state_icon, state_color) = match (j.finished_at, &j.finished_ok) {
+                (Some(_), Some(Ok(_)))  => ("✓", Color::Green),
+                (Some(_), Some(Err(_))) => ("✗", Color::Red),
+                (None, _)               => (icon, Color::Cyan),
+                _                       => (icon, Color::Cyan),
+            };
+            JobRow {
+                label: j.label.clone(),
+                kind_label: kind_label.to_string(),
+                bytes_done: j.bytes_done,
+                bytes_total: j.bytes_total,
+                pct,
+                state_icon: state_icon.to_string(),
+                state_color,
+                finished_ok,
+                finished_err,
+                indeterminate: j.bytes_total == 0 && j.finished_at.is_none(),
+                elapsed_ms: j.started_at.elapsed().as_millis() as u64,
+            }
+        }).collect();
+
+        // Build one line per job. Width budget: 1 (border) + 18 (state+label)
+        // + 8 (DL/UP) + 24 (bar) + 16 (size/percent) ≈ 67 → leaves 13+ for the
+        // tail on a 80-col terminal. Wider terminals will pad with spaces.
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let bar_w = 24usize.min(inner_w.saturating_sub(60).max(8));
+        let size_col_w = 14usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for row in &jobs_snapshot {
+            let pct_int = row.pct.round().clamp(0.0, 100.0) as u8;
+            let (bar, bar_color) = if row.indeterminate {
+                // Indeterminate: a moving 4-cell block of `█` over `░` stepping
+                // smoothly every ~150 ms.
+                let step = ((row.elapsed_ms / 150) % (bar_w as u64).max(1)) as usize;
+                let block_w = 4usize.min(bar_w);
+                let mut s = String::with_capacity(bar_w);
+                for i in 0..bar_w {
+                    if i >= step && i < step + block_w { s.push('█'); } else { s.push('░'); }
+                }
+                (s, Color::Cyan)
+            } else {
+                let filled = (pct_int as usize * bar_w / 100).min(bar_w);
+                let empty = bar_w.saturating_sub(filled);
+                let s = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
+                let col = if row.finished_ok {
+                    Color::Green
+                } else if row.finished_err {
+                    Color::Red
+                } else {
+                    Color::Cyan
+                };
+                (s, col)
+            };
+            let sizes = if row.bytes_total > 0 {
+                format!("{:>width$}", format!("{}/{}",
+                    format_bytes(row.bytes_done), format_bytes(row.bytes_total)
+                ), width = size_col_w)
+            } else if row.indeterminate {
+                format!("{:>width$}", format!("{}…", format_bytes(row.bytes_done)), width = size_col_w)
+            } else {
+                format!("{:>width$}", "", width = size_col_w)
+            };
+            let pct_str = if row.indeterminate {
+                "   …".to_string()
+            } else {
+                format!("{:>3}%", pct_int)
+            };
+            let label_w = inner_w.saturating_sub(bar_w + size_col_w + 12);
+            let label = if row.label.chars().count() > label_w {
+                truncate_label(&row.label, label_w)
+            } else {
+                format!("{:<width$}", row.label, width = label_w)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", row.state_icon), Style::default().fg(row.state_color).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} ", row.kind_label), Style::default().fg(Color::DarkGray)),
+                Span::styled(label, Style::default().fg(Color::White)),
+                Span::styled(format!(" {} ", bar), Style::default().fg(bar_color)),
+                Span::styled(sizes, Style::default().fg(Color::DarkGray)),
+                Span::styled(" ", Style::default()),
+                Span::styled(pct_str, Style::default().fg(row.state_color)),
+            ]));
+        }
+
+        let title = if self.jobs.len() > MAX_VISIBLE_JOBS {
+            format!(" Transfers ({}/{}) ", jobs_snapshot.len(), self.jobs.len())
+        } else {
+            format!(" Transfers ({}) ", jobs_snapshot.len())
+        };
+
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .style(Style::default().bg(Color::Black)),
+            area,
+        );
     }
 
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
@@ -2181,13 +2572,11 @@ impl App {
                     ]));
                     self.push_click(Rect::new(detail_inner_left, screenshot_row, detail_inner_w, 1), ClickTarget::Screenshot);
 
-                    let rec_lbl = if self.is_recording { "STOP Recording (saving...)" } else { "Start Video Recording" };
-                    let rec_color = if self.is_recording { Color::Red } else { Color::White };
                     let record_row = detail_top + (lines.len() as u16);
                     lines.push(Line::from(vec![
-                        Span::styled("  [v] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("Record Video:     ", Style::default().fg(Color::Gray)),
-                        Span::styled(rec_lbl, Style::default().fg(rec_color))
+                        Span::styled("  [v] ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Record Video:     ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Disabled (Quest 3)", Style::default().fg(Color::DarkGray))
                     ]));
                     self.push_click(Rect::new(detail_inner_left, record_row, detail_inner_w, 1), ClickTarget::RecordVideo);
 
@@ -2619,6 +3008,45 @@ fn format_bytes(b: u64) -> String {
     else { format!("{}B", b) }
 }
 
+/// Char-boundary-safe truncation for `draw_progress` labels.
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars { return s.to_string(); }
+    if max_chars < 2 { return "…".to_string(); }
+    let keep = max_chars.saturating_sub(1);
+    let truncated: String = s.chars().take(keep).collect();
+    format!("{}…", truncated)
+}
+
+/// Snapshot row used by `draw_progress` so the renderer doesn't have to
+/// borrow the live job list while emitting widgets.
+struct JobRow {
+    label: String,
+    kind_label: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    pct: f64,
+    state_icon: String,
+    state_color: Color,
+    finished_ok: bool,
+    finished_err: bool,
+    indeterminate: bool,
+    /// Elapsed milliseconds since the job started. Drives smooth animation for
+    /// indeterminate jobs.
+    elapsed_ms: u64,
+}
+
+/// Return the parent directory of an Android POSIX path, stopping at `/`.
+fn parent_remote_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(pos) => trimmed[..pos].to_string(),
+    }
+}
+
 /// Parse the Android package name from a standard OBB filename.
 ///
 /// OBB naming convention: `<main|patch>.<versionCode>.<packageName>.obb`.
@@ -2670,10 +3098,12 @@ fn run_loop(
     loop {
         app.tick_notifications();
         app.poll_logcat();
+        app.poll_devices_result();
+        app.tick_progress();
         terminal.draw(|f| app.draw(f))?;
 
         if last_poll.elapsed() > poll_interval {
-            app.refresh_devices();
+            app.start_async_device_refresh();
             last_poll = Instant::now();
         }
 
@@ -2681,8 +3111,8 @@ fn run_loop(
             match crossterm::event::read()? {
                 crossterm::event::Event::Key(key) => {
                     use crossterm::event::{KeyCode, KeyModifiers};
-                    if key.code == KeyCode::Char('q') && key.modifiers.is_empty() { break; }
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) { break; }
+                    if key.code == KeyCode::Char('q') && key.modifiers.is_empty() && !app.is_text_input_active() { break; }
                     app.handle_key(key);
                 }
                 crossterm::event::Event::Mouse(me) => app.handle_mouse(me),
@@ -2691,4 +3121,86 @@ fn run_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parent_remote_path() {
+        assert_eq!(parent_remote_path("/sdcard/Movies"), "/sdcard");
+        assert_eq!(parent_remote_path("/sdcard/Movies/"), "/sdcard");
+        assert_eq!(parent_remote_path("/sdcard"), "/");
+        assert_eq!(parent_remote_path("/"), "/");
+    }
+
+    #[test]
+    fn test_json_escape_roundtrip() {
+        let samples = [
+            r#"/Users/vin/Downloads"#,
+            r#"-s "Unity:V" C:\path\to\logs"#,
+            r#"plain text"#,
+        ];
+        for s in samples {
+            assert_eq!(json_unescape(&json_escape(s)), s);
+        }
+    }
+
+    #[test]
+    fn test_parse_obb_package() {
+        assert_eq!(
+            parse_obb_package("main.1.com.unrealestates.skillcamp.devskillcampvrtest.obb"),
+            Some("com.unrealestates.skillcamp.devskillcampvrtest".to_string())
+        );
+        assert_eq!(parse_obb_package("not_an_obb.apk"), None);
+        assert_eq!(parse_obb_package("short.1.obb"), None);
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(adb::files::shell_quote("/sdcard/My Video.mp4"), "'/sdcard/My Video.mp4'");
+        assert_eq!(adb::files::shell_quote("/sdcard/it's.mp4"), "'/sdcard/it'\\''s.mp4'");
+    }
+
+    #[test]
+    fn test_split_filter_args() {
+        assert_eq!(
+            adb::split_filter_args("-s '*:V' unity:E"),
+            vec!["-s", "*:V", "unity:E"]
+        );
+    }
+
+    #[test]
+    fn test_text_input_blocks_q_and_accepts_s() {
+        let mut app = App::new();
+        assert!(!app.is_text_input_active());
+
+        // Settings editing: typing 's' and 'q' must append characters, not save/quit.
+        app.view = View::Settings;
+        app.settings_focus = SettingsField::LogcatFilter;
+        assert!(app.is_text_input_active());
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('q')));
+        assert_eq!(app.logcat_filter_input, "sq");
+
+        // Logcat filter editing: also marks text input active.
+        app.settings_focus = SettingsField::None;
+        app.logcat_filter_focused = true;
+        assert!(app.is_text_input_active());
+    }
+
+    #[test]
+    fn test_page_up_down_direction() {
+        let mut app = App::new();
+        app.view = View::Logcat;
+        for i in 0..100 {
+            app.log_lines.push_back((format!("line {}", i), LogLevel::Info));
+        }
+        app.logcat_offset = 50;
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::PageUp));
+        assert_eq!(app.logcat_offset, 30);
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::PageDown));
+        assert_eq!(app.logcat_offset, 50);
+    }
 }

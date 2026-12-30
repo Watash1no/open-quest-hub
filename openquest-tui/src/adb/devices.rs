@@ -134,7 +134,9 @@ pub fn list_devices() -> Vec<Device> {
                 }
             }
 
-            devices_map.into_values().collect()
+            let mut devices: Vec<Device> = devices_map.into_values().collect();
+            devices.sort_by(|a, b| a.serial.cmp(&b.serial).then_with(|| a.id.cmp(&b.id)));
+            devices
         }
         _ => Vec::new(),
     }

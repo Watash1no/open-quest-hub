@@ -1,24 +1,13 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
-use crate::adb::files::{FileEntry, list_files, pull_file};
+use crate::adb::files::{FileEntry, list_files, pull_file, remote_size, shell_quote};
 
 fn wake_display(device_id: &str) {
     let _ = Command::new("adb")
         .args(["-s", device_id, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
         .status();
     std::thread::sleep(Duration::from_millis(700));
-}
-
-fn remote_size(device_id: &str, path: &str) -> Option<u64> {
-    let output = Command::new("adb")
-        .args(["-s", device_id, "shell", "stat", "-c", "%s", path])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()
 }
 
 fn merged_output(output: &std::process::Output) -> String {
@@ -55,6 +44,7 @@ pub fn enable_wifi_adb(device_id: &str) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn disable_wifi_adb(device_id: &str) -> Result<(), String> {
     let output = Command::new("adb")
         .args(["-s", device_id, "usb"])
@@ -69,44 +59,62 @@ pub fn disable_wifi_adb(device_id: &str) -> Result<(), String> {
 }
 
 pub fn get_device_ip(device_id: &str) -> Result<String, String> {
-    let output = Command::new("adb")
-        .args(["-s", device_id, "shell", "ip", "route"])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if line.contains("src ") && line.contains("wlan0") {
-            if let Some(ip) = line.split("src ").nth(1) {
-                return Ok(ip.split_whitespace().next().unwrap_or("").trim().to_string());
+    // Wi-Fi-specific sources in reliability order. `ip -f inet addr show
+    // wlan0` is the most dependable on modern Android/toybox; `ip route` and
+    // `ifconfig wlan0` cover older builds. `ip route` is filtered to its
+    // wlan0 line so a USB-tethering address can't win.
+    let attempts: [(&[&str], bool); 3] = [
+        (&["ip", "-f", "inet", "addr", "show", "wlan0"], false),
+        (&["ip", "route"], true),
+        (&["ifconfig", "wlan0"], false),
+    ];
+    for (args, require_wlan0) in attempts {
+        let output = Command::new("adb")
+            .args(["-s", device_id, "shell"])
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if require_wlan0 && !line.contains("wlan0") {
+                continue;
+            }
+            if let Some(ip) = extract_ipv4(line) {
+                return Ok(ip);
             }
         }
     }
+    Err("Could not find device IP — is Wi-Fi connected?".to_string())
+}
 
-    // Fallback: ifconfig wlan0
-    let output2 = Command::new("adb")
-        .args(["-s", device_id, "shell", "ifconfig", "wlan0"])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    let stdout2 = String::from_utf8_lossy(&output2.stdout);
-    for line in stdout2.lines() {
-        if line.contains("inet addr:") {
-            if let Some(ip) = line.split("inet addr:").nth(1) {
-                if let Some(ip_clean) = ip.split_whitespace().next() {
-                    return Ok(ip_clean.trim().to_string());
-                }
-            }
-        } else if line.contains("inet ") {
-            if let Some(ip) = line.split("inet ").nth(1) {
-                if let Some(ip_clean) = ip.split_whitespace().next() {
-                    return Ok(ip_clean.trim().to_string());
+/// Pull the first plausible IPv4 address out of a line of `ip`/`ifconfig`
+/// output (handles `inet 1.2.3.4/24`, `inet addr:1.2.3.4`, `src 1.2.3.4`).
+fn extract_ipv4(line: &str) -> Option<String> {
+    for marker in ["inet ", "inet addr:", "src "] {
+        if let Some(rest) = line.split(marker).nth(1) {
+            if let Some(tok) = rest
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .next()
+            {
+                let tok = tok.trim_matches('.').to_string();
+                if is_usable_ipv4(&tok) {
+                    return Some(tok);
                 }
             }
         }
     }
+    None
+}
 
-    Err("Could not find IP address".to_string())
+fn is_usable_ipv4(s: &str) -> bool {
+    if s == "127.0.0.1" || s == "0.0.0.0" {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
 }
 
 pub fn setup_wireless_adb(device_id: &str) -> Result<String, String> {
@@ -393,15 +401,16 @@ fn format_epoch_mod_time(epoch: f64) -> String {
 }
 
 pub fn delete_remote_media(device_id: &str, path: &str) -> Result<(), String> {
+    let rm_cmd = format!("rm -rf {}", shell_quote(path));
     let output = Command::new("adb")
-        .args(["-s", device_id, "shell", "rm", "-rf", path])
+        .args(["-s", device_id, "shell", &rm_cmd])
         .output()
         .map_err(|e| e.to_string())?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+        Err(merged_output(&output))
     }
 }
 
